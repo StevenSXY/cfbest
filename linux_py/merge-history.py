@@ -147,11 +147,31 @@ def parse_best(path: Path):
 
 
 def load_pool(path: Path):
-    """加载历史池（无时间过期，仅结构校验）"""
-    try:
-        return json.loads(path.read_text()) if path.exists() else {}
-    except Exception:
+    """加载历史池（无时间过期，仅结构校验）。
+
+    ⚠️ 读失败必须显式报错，不能静默返回 {}。
+    2026-12-05 实测: 某轮 load_pool 抛异常被 except 吞掉 → 返回 {} → 阶段 A 跳过
+    → alive_keys 为空 → 补位候选 0 个 → 榜单从 47 条塌到 18 条, 且全程只打印
+    「无补位候选」一句, 看不出是读池失败。静默降级比崩溃危险: 崩溃会重建,
+    静默降级会安静地把烂榜单推给客户端。
+    """
+    if not path.exists():
+        print(f"[merge-history] ⚠️ 池文件不存在: {path} (按空池处理)", file=sys.stderr)
         return {}
+    try:
+        raw = path.read_text()
+        pool = json.loads(raw)
+    except Exception as e:
+        print(f"[merge-history] ❌ 池文件读取失败: {path} → {type(e).__name__}: {e}",
+              file=sys.stderr)
+        print(f"[merge-history] ❌ 文件大小 {path.stat().st_size if path.exists() else 0} 字节"
+              f" → 本轮无补位, 榜单将只剩当次测速结果", file=sys.stderr)
+        return {}
+    if not isinstance(pool, dict):
+        print(f"[merge-history] ❌ 池文件结构异常: 顶层是 {type(pool).__name__}, 期望 dict",
+              file=sys.stderr)
+        return {}
+    return pool
 
 
 def pool_items(pool):

@@ -1,12 +1,24 @@
 #!/bin/bash
 set -euo pipefail
 
+# ⚠️ SCRIPT_DIR 必须在任何 cd 之前算, 且用 readlink -f 解析绝对路径。
+# 2026-12-05 事故: 原代码先 `cd /home/stevensxy/cfip-tools/linux_py` 再算
+#   SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# 当脚本以相对路径 `./cfip-updater.sh` 启动时(Bash cron 即如此),
+# BASH_SOURCE[0] 在切换后的 cwd 下已无法解析到脚本真实所在目录,
+# 结果 SCRIPT_DIR 落到 linux_py → --pool 指向了不存在的
+# linux_py/history_pool.json → merge-history 以空/新建池运行
+# → 池从 79 个塌成 24 个, 补位候选只剩 7 个, 榜单从 47 条掉到 23 条。
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+if [ ! -f "$SCRIPT_DIR/history_pool.json" ]; then
+  echo "ERROR: 池文件不存在: $SCRIPT_DIR/history_pool.json (SCRIPT_DIR=$SCRIPT_DIR)" >&2
+  exit 1
+fi
+
 cd /home/stevensxy/cfip-tools/linux_py
 
 # 测速阶段必须直连（防止代理干扰 --resolve 测速）
 unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
-
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}" )" && pwd)"
 
 # 阶段1: cfip 测速（不推送，合并后再统一推）
 /usr/bin/python3 update.py \
@@ -97,7 +109,21 @@ if ! git diff --cached --quiet; then
   git -c user.name="IP Update Bot" \
       -c user.email="ip-update-bot@users.noreply.github.com" \
       commit -m "Auto update best IPs"
-  git "${GIT_PROXY_ARGS[@]}" push origin "$BRANCH" 2>&1 || { echo "ERROR: GitHub push failed" >&2; }
+  # 2026-12-02: 加 3 次重试。首次推送曾报 gnutls_handshake failed(偶发 TLS 抖动),
+  # 原逻辑一失败就放弃, 要等下一轮 cron —— 客户端会一直拿旧榜单。指数退避 10/20/30s。
+  _push_ok=0
+  for _i in 1 2 3; do
+    if git "${GIT_PROXY_ARGS[@]}" push origin "$BRANCH" 2>&1; then
+      _push_ok=1; break
+    fi
+    echo "⚠️ push 第 $_i 次失败, $((_i*10))s 后重试..." >&2
+    sleep $((_i*10))
+  done
+  if [ "$_push_ok" -eq 1 ]; then
+    echo "✅ GitHub push 成功"
+  else
+    echo "ERROR: GitHub push failed (已重试 3 次)" >&2
+  fi
 else
   echo "无变更，跳过推送"
 fi
