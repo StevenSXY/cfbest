@@ -50,6 +50,16 @@ SPEED_TIMEOUT = 20          # 单节点复测超时（秒）；10MB 口径下 15
 FAST_MIN = 25.0             # ★ 速度门槛 (Mbps)。V5 回退 11-26 原值 (>25M)。
                             # 12-02 曾提到 30M, 但用户选 A: 保持基线行为,
                             # 只在「测量可信度」上加码, 不在「门槛高低」上加码。
+# ── 延迟判据 (2026-12-05 新增) ──
+# 依据: 用户主要刷 X/YouTube/TikTok, 这三个都是「大量小请求」型应用,
+# 带宽 8M 就够 1080p, 真正决定体验的是每个请求要等多久。
+# 实测断层: 优质档 74-115ms, 劣质档 239-322ms, 150ms 落在断层上。
+LAT_STAR_MAX = 120.0        # ★ 的延迟上限 (ms)。2026-12-05 用户选 A(严格精选):
+                            # 150ms 会给出 15-18 个 ★, 稀释了「一眼可辨」的价值。
+                            # 120ms 落在实测最低档(74/84/109/119ms)内, 约 5-8 个。
+LAT_OK_MAX = 250.0          # ☆ 的延迟上限 (ms)
+STAR_MIN_SPEED = 25.0       # ★ 的速度下限 (Mbps)
+OK_MIN_SPEED = 15.0         # ☆ 的速度下限 (Mbps)。原 12M 会放进一堆勉强可用的节点
 STABLE_MAX = 10.0           # ★/☆ 的 CV 上限 (%)。超过即「不稳」, 再快也不标。
 UNSTABLE_MAX = 30.0         # ☆ 的 CV 上限 (%)。CV >= 30 时不打任何标记 ——
                             # 实测有节点 cv=92.9 / 75.8 仍被标 ☆, 混进「轻微抖动」里,
@@ -104,7 +114,9 @@ BEST_TOP_N = 0              # 榜单截断条数。0 = 不截断 (2026-12-02 V5 
                             # 「58 条手动测延迟太慢」, 但截断会砍掉大量 ≥25M 的可用节点。
 POOL_FILL_MAX = 20          # 单轮兜底最多测几个 (每个 2MB, 上限 40MB/轮) —— 控制流量成本
 
-LINE_RE = re.compile(r"^([\d\.]+):(\d+)#([A-Z]+)_(\d+)\s+\[([\d\.]+)M(?:\s+cv([\d\.]+))?\]")
+# 格式: `ip:port#REGION_1 [45.84M cv1.7 115ms] ★` —— cv 和 lat 都可选,
+# 且可单独出现(无 cv 但有 lat)。2026-12-05 加 lat 后必须让 cv 组也可选。
+LINE_RE = re.compile(r"^([\d\.]+):(\d+)#([A-Z]+)_(\d+)\s+\[([\d\.]+)M(?:\s+cv([\d\.]+))?(?:\s+(\d+)ms)?\]")
 
 
 def load_full_cv(path: Path) -> dict:
@@ -122,7 +134,7 @@ def load_full_cv(path: Path) -> dict:
         m = LINE_RE.match(line.strip())
         if not m:
             continue
-        ip, port, _region, _idx, _speed, cv = m.groups()
+        ip, port, _region, _idx, _speed, cv, _lat = m.groups()
         if cv:
             out[f"{ip}:{port}"] = float(cv)
     return out
@@ -140,7 +152,7 @@ def parse_best(path: Path):
         m = LINE_RE.match(line)
         if not m:
             continue
-        ip, port, region, idx, speed, cv = m.groups()
+        ip, port, region, idx, speed, cv, _lat = m.groups()
         rows.append((ip, int(port), region, int(idx), float(speed),
                      float(cv) if cv else None))
     return rows
@@ -274,28 +286,37 @@ def update_pool(pool, rows, hist=None):
 
 
 async def tcp_alive(ip: str, port: int, timeout: float):
+    """TCP 握手连通性 + 延迟。返回延迟(ms)或 None(不通)。
+
+    2026-12-05: 原实现只返回 bool, 把握手耗时丢掉了。而握手耗时正是
+    小火箭 CONNECT 连通性测试测的东西 —— 用户刷 X/YouTube/TikTok 时
+    真正感知的也是它。顺手保留, 零额外网络成本。
+    """
+    import time as _t
+    t0 = _t.perf_counter()
     try:
         _, writer = await asyncio.wait_for(
             asyncio.open_connection(ip, port), timeout=timeout
         )
+        lat_ms = (_t.perf_counter() - t0) * 1000
         writer.close()
         try:
             await writer.wait_closed()
         except Exception:
             pass
-        return True
+        return lat_ms
     except Exception:
-        return False
+        return None
 
 
 async def filter_alive(items, timeout=TCP_TIMEOUT, workers=TCP_WORKERS):
-    """并发 TCP 预检，返回 (item, alive) 列表"""
+    """并发 TCP 预检，返回 (item, latency_ms) 列表。latency_ms 为 None 表示不通。"""
     sem = asyncio.Semaphore(workers)
 
     async def check(item):
         async with sem:
-            ok = await tcp_alive(item[1], item[2], timeout)
-            return (item, ok)
+            lat = await tcp_alive(item[1], item[2], timeout)
+            return (item, lat)
 
     results = await asyncio.gather(*(check(i) for i in items))
     return results
@@ -373,7 +394,7 @@ def miss_limit(rec):
     return min(MISS_BASE + count // MISS_PER_COUNT, MISS_MAX_CAP)
 
 
-def quality_mark(cv, speed, rec):
+def quality_mark(cv, speed, rec, lat=None):
     """质量标记: 让「优质节点」在 Clash/小火箭列表里一眼可辨。
 
     2026-11-26 实测依据: 同一批节点连测 3 轮, CV 中位 15.1%, 4/16 节点 CV>25%,
@@ -408,36 +429,51 @@ def quality_mark(cv, speed, rec):
                     return " ~"
             except Exception:
                 pass
-    if cv is None:
-        # 当次榜的 CV 来源有两处: best_ips.txt 方括号里的数值 / full_ips.txt 回填。
-        # 都拿不到时(该节点本轮没被 update.py 测到, 只是沿用了旧榜), 退回池内记录的
-        # CV —— 池里的 cv_ts 是上一次真正测出它的时间, 新鲜度由下面的 CV_STALE_H 把关。
-        # 2026-12-04: 168.138.176.180 池内 cv=0.6 streak=2, 却因榜上无 CV 拿不到 ★。
-        if rec and rec.get("cv") is not None:
-            cv = rec.get("cv")
-        else:
-            return ""
-    # CV 必须新鲜: 当次榜的 CV 来自上一轮 merge 写进 best_ips.txt 的值, 不查时间戳
-    # 会让 3 天前的旧 CV 混进本轮判定。补位/兜底/复测的 CV 都是本轮新算的。
-    cv_ts = rec.get("cv_ts") if rec else None
-    if not cv_ts:
-        return ""   # 无时间戳 = 来路不明的旧 CV, 不判
-    try:
-        from datetime import datetime as _dt
-        if (_dt.now() - _dt.fromisoformat(cv_ts)).total_seconds() / 3600 > CV_STALE_H:
-            return ""
-    except Exception:
-        return ""
+    if cv is None and rec and rec.get("cv") is not None:
+        cv = rec.get("cv")   # 池内旧 CV 仅用于显示, 不再决定是否有资格判星
 
-    # 判据 (2026-12-05 修订): 回到 11-26「当轮实测即时判定」。
-    # 删除 star_streak 门槛的依据: 6 轮实测证明 streak 的累加依据是池内 speed/cv,
-    # 而池内数据会滞后 (45.66.129.216 池记 63.25M, 7h 后实测 0.2M)。用会过时的
-    # 数据累积出来的「连续达标」不是稳定性证据, 反而让标记系统性滞后。
-    # 11-26 的 ★ = 「这一轮亲手测到它快」, 是唯一可靠的信息源。
+    # CV 新鲜度 (2026-12-05 降级): 旧实现此处无条件 return "", 导致延迟极低
+    # 但 CV 过期的节点被一票否决。实证: 45.192.200.133 60.17M/74ms 是全榜最优,
+    # 因 cv_ts 超 6h 直接返回空 —— 而延迟是本轮刚测的, 比陈旧 CV 可靠得多。
+    # 现改为: 有本轮延迟时 CV 新鲜度不参与判定; 仅当无延迟数据(需退回旧口径)时才把关。
+    cv_fresh = False
+    cv_ts = rec.get("cv_ts") if rec else None
+    if cv_ts:
+        try:
+            from datetime import datetime as _dt
+            cv_fresh = (_dt.now() - _dt.fromisoformat(cv_ts)).total_seconds() / 3600 <= CV_STALE_H
+        except Exception:
+            cv_fresh = False
+
+    # ── 判据 (2026-12-05 重构: 延迟优先) ──
+    # 旧判据 ★ = CV<10 且 speed>25 只看吞吐, 与用户实际场景(刷网页/短视频)错配。
+    # 实测: 5 个 ★ 里 3 个延迟 >240ms, 而 60M/74ms 的好节点因 cv11.6 被踢出。
+    # 新判据: 延迟是主判据(CV 只作辅助提示), 理由:
+    #   - X/TikTok 是大量小请求, 每个都要等握手
+    #   - YouTube 1080p 仅需 8M, 带宽早在够用区间
+    #   - 延迟不是测量噪声, CV 是
+    # 延迟缺失(尚未测到)时退回旧口径, 不让节点因缺数据而失格。
+    if lat is None:
+        rec_lat = rec.get("lat_ms") if rec else None
+        if rec_lat is not None:
+            lat = float(rec_lat)
+
+    if lat is not None:
+        if lat >= LAT_OK_MAX:
+            return ""                                  # 延迟过高, 不推荐
+        if lat < LAT_STAR_MAX and speed >= STAR_MIN_SPEED:
+            # CV 不再参与 ★ 判定 (2026-12-05 用户决定)。
+            # 依据: CV 是「同分钟双测差异」= 测量噪声, 与刷网页/短视频的体验无关。
+            # 实证: 45.192.200.133 60.17M/74ms 是全榜最优, 却因 cv11.6 被踢出 ★。
+            # 速度从 60M 波动到 45M 用户感知不到, 但每请求多等 200ms 立刻能感觉到。
+            return " ★"
+        if speed >= OK_MIN_SPEED:
+            return " ☆"
+        return ""
+    # 无延迟数据 → 退回旧口径。此时 CV 是唯一依据, 必须先通过新鲜度检查。
+    if not cv_fresh or cv is None:
+        return ""
     if cv >= STABLE_MAX:
-        # 不稳。分两种: CV 10-30% 是「快但不稳」(可用但别首选);
-        # CV >= 30% 速度数字本身没有参考价值 —— 实测 SG_9 cv=92.9 / SG_3 cv=75.8
-        # 也被标 ☆, 和「轻微抖动」混在一起, ☆ 就失去意义了。
         if cv >= UNSTABLE_MAX:
             return ""
         return " ☆" if speed > 25.0 else ""
@@ -456,9 +492,13 @@ def render_row(ip, port, region, speed, idx, rec=None, cv=None):
     只有当轮补位/兜底节点(直接带 cv 走 merged_rows)能拿 ★。
     这也解释了「★ 永远只有 1-3 个」—— 不是判据严, 是数据链断了。
     """
-    mark = quality_mark(cv, speed, rec)
+    # 延迟必须显示: 它是新的主判据, 不显示则用户无法理解为何某节点没星。
+    # 格式与 cv 同放方括号内(`[45.84M cv1.7 115ms]`), LINE_RE 已兼容。
+    lat = rec.get("lat_ms") if rec else None
+    mark = quality_mark(cv, speed, rec, lat)
     cv_part = f" cv{round(cv, 1):g}" if cv is not None else ""
-    return f"{ip}:{port}#{region}_{idx} [{speed:.2f}M{cv_part}]{mark}"
+    lat_part = f" {round(float(lat))}ms" if lat is not None else ""
+    return f"{ip}:{port}#{region}_{idx} [{speed:.2f}M{cv_part}{lat_part}]{mark}"
 
 
 def main():
@@ -490,10 +530,17 @@ def main():
 
     # ── 阶段 A: 健康驱逐（全池 TCP 预检，连续失败才移除）──
     items = pool_items(pool)
+    lat_by_key = {}   # key → 本轮 TCP 握手延迟(ms), 供 quality_mark 判星
     if items:
         probe_results = asyncio.run(filter_alive(items))
-        alive_keys = {it[0] for it, ok in probe_results if ok}
+        alive_keys = {it[0] for it, lat in probe_results if lat is not None}
         survive_ratio = len(alive_keys) / len(items)
+        # 延迟落池: 存活节点写入本轮握手耗时, 供本批判星 + 下一轮参考
+        for it, lat in probe_results:
+            if lat is not None:
+                lat_by_key[it[0]] = lat
+                pool[it[0]]["lat_ms"] = round(lat, 1)
+                pool[it[0]]["lat_ts"] = now.isoformat(timespec="minutes")
 
         # 网络故障保护(2026-09-09 19:00 实测: 上游出口断流时全池 TCP 大面积失败,
         # 当日霸主 211.110.208.116 等被误驱逐; 恢复后它们其实是好节点)。
@@ -504,9 +551,9 @@ def main():
             removed_dead = []
         else:
             removed_dead = []
-            for it, ok in probe_results:
+            for it, lat in probe_results:
                 key = it[0]
-                if ok:
+                if lat is not None:
                     pool[key]["miss"] = 0
                 else:
                     pool[key]["miss"] = pool[key].get("miss", 0) + 1
@@ -523,6 +570,7 @@ def main():
         print(f"[merge-history] 池存活 {len(pool)}/{len(items)} (功勋容错: 每2次上榜+1轮, 上限 {MISS_MAX_CAP} 轮)")
     else:
         alive_keys = set()
+        lat_by_key = {}
 
     # 链路降级标记: 阶段 B 有足够样本且健康比例过低时置 True, 供阶段 C/C2 放宽容差
     link_degraded = False
