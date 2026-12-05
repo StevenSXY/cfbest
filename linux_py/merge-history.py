@@ -54,14 +54,10 @@ STABLE_MAX = 10.0           # ★/☆ 的 CV 上限 (%)。超过即「不稳」,
 UNSTABLE_MAX = 30.0         # ☆ 的 CV 上限 (%)。CV >= 30 时不打任何标记 ——
                             # 实测有节点 cv=92.9 / 75.8 仍被标 ☆, 混进「轻微抖动」里,
                             # 让 ☆ 失去区分度。这类节点的速度数字本身不可信。
-STAR_STREAK_MIN = 2         # ★ 需要的连续达标轮数。CV 是「同一分钟内双测」的差异,
-                            # 测不出跨时段衰减 —— 单轮达标往往只是「那一分钟刚好快」。
-CV_STALE_H = 12.0           # CV 新鲜期(小时)。当次榜的 CV 来自上一轮 merge 写入的
+CV_STALE_H = 6.0            # CV 新鲜期(小时)。当次榜的 CV 来自上一轮 merge 写入的
                             # best_ips.txt, 不查时间戳会让旧 CV 混进本轮判定。
-                            # 原 6h → 12h (2026-12-04 实测): 池 72 条而每轮只测 24-31 个,
-                            # 节点常 6h 内轮不到复测 → 最稳的两个 (57.182.89.177 streak=8 /
-                            # 54.248.15.203 streak=3) 因 CV 过期被踢出标记判定。
-                            # 可信度已由 STAR_STREAK_MIN 兜住, CV 新鲜期不必卡这么死。
+                            # (2026-12-05 收回 6h: 原放宽至 12h 的理由是「给 star_streak
+                            # 累积更多机会」, streak 已删除, 该理由随之消失。)
 NETWORK_FAIL_RATIO = 0.30   # 全池 TCP 存活率低于此值 → 判定网络故障期, 跳过驱逐/miss 累计
 DEGRADE_MASS_RATIO = 0.40   # 单轮复测降级比例高于此值 → 线路级劣化, 本轮不累计 degrade
                             # (2026-09-12 实测: 98 节点复测降级 60 个/健康比例 39%, 高于 30% 保护阈值,
@@ -76,7 +72,7 @@ RESTORE_COUNT_CAP = 6       # 重新入池时恢复的历史 count 上限。原 
 MIN_RATIO_SAMPLE = 8        # 比例类判据(健康比例/降级比例)的最少样本数, 样本不足时只记录不判定
 PENDING_DEGRADE_STRIKES = 2 # 连续 N 轮补位实测 < 12M 才 degrade+1 (容忍抖动型节点:
                             # 60.130.209.253 在 0.4M 与 32M 间摆动, 单轮判定会误杀)
-SPEED_STALE_H = 24          # 池内 speed 超过此小时数 → 榜单标 ~ 表示数字存疑
+SPEED_STALE_H = 6           # 池内 speed 超过此小时数 → 榜单标 ~ 表示数字存疑
                             # 2026-11-30: 实测 9 条节点 speed 超 24h 未刷新(最久 47h),
                             # 仍按旧值参与排序与 ★ 判定, 会误导手动选节点。
 PROBE_STATS_MIN = 5         # 补位实测成功率判据的最少样本数
@@ -378,12 +374,16 @@ def quality_mark(cv, speed, rec):
                     + int(rec.get("speed_fail", 0)))
         if abnormal > 0:
             return " ⚠"
-        # speed 数字过期(主测速没测到该节点、补位也没测到) → 标 ~ 提示存疑
-        last = rec.get("last_speed_check")
-        if last:
+        # speed 数字过期 → 标 ~ 提示存疑。
+        # 2026-12-05 修 bug: 原实现查 last_speed_check(语义=最后一次「尝试」测速),
+        # 但速度数字来自 cv_ts(最后一次「测出成绩」)。两字段可以差很远 —— 实测
+        # 45.66.129.216 last_speed_check=7.1h 但 speed 值更早, 仍被判为新鲜。
+        # 统一查 cv_ts: 它才是「这个速度数字何时测得」的真实时间戳。
+        _stale = rec.get("cv_ts")
+        if _stale:
             try:
                 from datetime import datetime as _dt
-                age_h = (_dt.now() - _dt.fromisoformat(last)).total_seconds() / 3600
+                age_h = (_dt.now() - _dt.fromisoformat(_stale)).total_seconds() / 3600
                 if age_h > SPEED_STALE_H:
                     return " ~"
             except Exception:
@@ -409,12 +409,11 @@ def quality_mark(cv, speed, rec):
     except Exception:
         return ""
 
-    # V5 判据 (2026-12-02 用户选 A): 回退 11-26 基线 + 只加跨轮验证。
-    # 速度门槛回到 >25M (11-26 原值), 不引入 30M/22M 那套分档;
-    # ☆ 语义也回到 11-26: 快但不稳 (CV>=10 且 >25M)。
-    # 唯一新增: ★ 需要 star_streak >= 2 —— CV 只是「同一分钟内测两遍」的差异,
-    # 测不出跨时段衰减。实测 10:26 那轮 3 个 ★ 到 11:15 只有 30-37M, 而未标记的
-    # JP_5 实测 50M —— 用户实际体验的是跨时段能力, 不是单次抖动。
+    # 判据 (2026-12-05 修订): 回到 11-26「当轮实测即时判定」。
+    # 删除 star_streak 门槛的依据: 6 轮实测证明 streak 的累加依据是池内 speed/cv,
+    # 而池内数据会滞后 (45.66.129.216 池记 63.25M, 7h 后实测 0.2M)。用会过时的
+    # 数据累积出来的「连续达标」不是稳定性证据, 反而让标记系统性滞后。
+    # 11-26 的 ★ = 「这一轮亲手测到它快」, 是唯一可靠的信息源。
     if cv >= STABLE_MAX:
         # 不稳。分两种: CV 10-30% 是「快但不稳」(可用但别首选);
         # CV >= 30% 速度数字本身没有参考价值 —— 实测 SG_9 cv=92.9 / SG_3 cv=75.8
@@ -423,8 +422,7 @@ def quality_mark(cv, speed, rec):
             return ""
         return " ☆" if speed > 25.0 else ""
     if speed > 25.0:
-        streak = int(rec.get("star_streak", 0)) if rec else 0
-        return " ★" if streak >= STAR_STREAK_MIN else ""
+        return " ★"
     return ""
 
 
@@ -552,12 +550,6 @@ def main():
             if _bcv is not None:
                 pool[key]["cv"] = round(_bcv, 1)
                 pool[key]["cv_ts"] = now.isoformat(timespec="minutes")
-                # star_streak: 连续达标轮数。链路熔断期(skip_reason)不更新 ——
-                # 整条线都慢时把全池 streak 清零是误伤, 不是节点变差。
-                if not skip_reason and speeds[key] >= FAST_MIN and _bcv < STABLE_MAX:
-                    pool[key]["star_streak"] = int(pool[key].get("star_streak", 0)) + 1
-                elif not skip_reason:
-                    pool[key]["star_streak"] = 0
             if not skip_reason:
                 if speeds[key] < DEGRADE_THRESHOLD:
                     pool[key]["degrade"] = pool[key].get("degrade", 0) + 1
@@ -677,13 +669,6 @@ def main():
                 if _cv is not None:
                     pool[key]["cv"] = round(_cv, 1)   # CV 一并回写, 供 ✓保底与下次参考
                     pool[key]["cv_ts"] = datetime.now().isoformat(timespec="minutes")
-                    # star_streak (2026-12-02): 连续达标轮数, ★ 需要 >= STAR_STREAK_MIN。
-                    # 链路降级期(cand_mass_degrade)不更新, 避免全池误清零。
-                    if not cand_mass_degrade:
-                        if cur >= FAST_MIN and _cv < STABLE_MAX:
-                            pool[key]["star_streak"] = int(pool[key].get("star_streak", 0)) + 1
-                        else:
-                            pool[key]["star_streak"] = 0
                 pool[key]["degrade"] = 0
                 pool[key]["pending_degrade"] = 0
                 pool[key]["last_speed_check"] = datetime.now().isoformat(timespec="minutes")
@@ -849,12 +834,6 @@ def main():
                     if _fcv is not None:
                         pool[key]["cv"] = round(_fcv, 1)
                         pool[key]["cv_ts"] = datetime.now().isoformat(timespec="minutes")
-                        # star_streak (2026-12-02): 兜底入榜同样累积连续达标轮数
-                        if not fill_degraded:
-                            if cur >= FAST_MIN and _fcv < STABLE_MAX:
-                                pool[key]["star_streak"] = int(pool[key].get("star_streak", 0)) + 1
-                            else:
-                                pool[key]["star_streak"] = 0
                     pool[key]["degrade"] = 0
                     pool[key]["speed_fail"] = 0
                     pool[key]["last_speed_check"] = datetime.now().isoformat(timespec="minutes")
