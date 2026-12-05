@@ -47,16 +47,44 @@ SPEED_DOWNLOAD_BYTES = 10000000 # 复测下载量（10MB/节点，与 cfip 主�
                                 # 导致 DEGRADE_THRESHOLD=12M 把合格节点大面积误杀 → 补位候选全不达标。
                                 # 代价: 50 节点 ≈ 500MB/轮, 3 轮/天 ≈ 1.5GB/天。
 SPEED_TIMEOUT = 20          # 单节点复测超时（秒）；10MB 口径下 15s 偏紧
+FAST_MIN = 25.0             # ★ 速度门槛 (Mbps)。V5 回退 11-26 原值 (>25M)。
+                            # 12-02 曾提到 30M, 但用户选 A: 保持基线行为,
+                            # 只在「测量可信度」上加码, 不在「门槛高低」上加码。
+STABLE_MAX = 10.0           # ★/☆ 的 CV 上限 (%)。超过即「不稳」, 再快也不标。
+UNSTABLE_MAX = 30.0         # ☆ 的 CV 上限 (%)。CV >= 30 时不打任何标记 ——
+                            # 实测有节点 cv=92.9 / 75.8 仍被标 ☆, 混进「轻微抖动」里,
+                            # 让 ☆ 失去区分度。这类节点的速度数字本身不可信。
+STAR_STREAK_MIN = 2         # ★ 需要的连续达标轮数。CV 是「同一分钟内双测」的差异,
+                            # 测不出跨时段衰减 —— 单轮达标往往只是「那一分钟刚好快」。
+CV_STALE_H = 12.0           # CV 新鲜期(小时)。当次榜的 CV 来自上一轮 merge 写入的
+                            # best_ips.txt, 不查时间戳会让旧 CV 混进本轮判定。
+                            # 原 6h → 12h (2026-12-04 实测): 池 72 条而每轮只测 24-31 个,
+                            # 节点常 6h 内轮不到复测 → 最稳的两个 (57.182.89.177 streak=8 /
+                            # 54.248.15.203 streak=3) 因 CV 过期被踢出标记判定。
+                            # 可信度已由 STAR_STREAK_MIN 兜住, CV 新鲜期不必卡这么死。
 NETWORK_FAIL_RATIO = 0.30   # 全池 TCP 存活率低于此值 → 判定网络故障期, 跳过驱逐/miss 累计
 DEGRADE_MASS_RATIO = 0.40   # 单轮复测降级比例高于此值 → 线路级劣化, 本轮不累计 degrade
                             # (2026-09-12 实测: 98 节点复测降级 60 个/健康比例 39%, 高于 30% 保护阈值,
                             #  未熔断 → 40 个节点被一次性永久驱逐)
-MAX_POOL_SIZE = 120         # 池容量上限, 超出后淘汰功勋最低且不在当次榜的条目
+MAX_POOL_SIZE = 120         # 池容量上限。(2026-12-02 V5 回调: 由 50 恢复 120 —— 用户选 A,
+                            # 保持 11-26 行为, 不在缩小筛子这条路上继续加码。50 那次实测
+                            # 因淘汰判据只排除当次榜而误删 13 条榜单节点, 含 2 个 ★。)
 RESTORE_COUNT_CAP = 6       # 重新入池时恢复的历史 count 上限。原 16 → miss 容错直接顶到上限 8 轮,
                             # 等于把「已被驱逐过的差节点」永久豁免 8 轮, 且每次驱逐都留档 →
                             # 驱逐机制实际失效(2026-11-25 实测 123.111.169.70 历史驱逐 3 次仍 count=17)。
                             # 6 → 容错 3+6//2=6 轮, 仍给优质回池节点缓冲, 但不再无上限洗活。
 MIN_RATIO_SAMPLE = 8        # 比例类判据(健康比例/降级比例)的最少样本数, 样本不足时只记录不判定
+PENDING_DEGRADE_STRIKES = 2 # 连续 N 轮补位实测 < 12M 才 degrade+1 (容忍抖动型节点:
+                            # 60.130.209.253 在 0.4M 与 32M 间摆动, 单轮判定会误杀)
+SPEED_STALE_H = 24          # 池内 speed 超过此小时数 → 榜单标 ~ 表示数字存疑
+                            # 2026-11-30: 实测 9 条节点 speed 超 24h 未刷新(最久 47h),
+                            # 仍按旧值参与排序与 ★ 判定, 会误导手动选节点。
+PROBE_STATS_MIN = 5         # 补位实测成功率判据的最少样本数
+PROBE_DEAD_MIN = 8          # 彻底死节点判据: 实测机会 >= 8 次且成功 0 次才清。
+                            # 刻意从严 —— 这不是筛选, 是清理已证明通不了的节点。
+PROBE_STATS_RATIO = 0.25    # 实测成功率低于此值 → 驱逐(低效节点)
+                            # 阈值取 25% 而非 33%: 45.8.173.99 成功率 33% 但池内速度 47M,
+                            # 属高价值难命中节点, 不该被清。实测数据 2026-11-22~30。
 SPEED_FAIL_MAX = 3          # 连续复测失败上限(测速失败驱逐)。与 DEGRADE_MAX 同为 3 次 ≈3 天。
                             # 存在的理由: TCP 存活但 HTTPS 测速持续失败的节点, 旧版既不扣 miss
                             # (TCP 活着) 也不累计 degrade(没有速度值) → 永久卡在池里。
@@ -75,9 +103,33 @@ ABS_MIN_SPEED = 4.0         # 入榜绝对下限 (Mbps), 不随链路降级缩�
 POOL_FILL_TARGET = 15       # 榜条数低于此值时启用「池兜底补厚」(阶段 C2)
                             # 依据: 2026-11-08 12:06 单轮噪声只出 2 条上榜, 而同池 57 个 ≥12M;
                             # 老逻辑没有兜底, 单轮测速失真 = 全网榜单失真。
+BEST_TOP_N = 0              # 榜单截断条数。0 = 不截断 (2026-12-02 V5 用户选 A:
+                            # 保持 11-26 行为, 客户端节点数不下调)。原先设 32 是因为
+                            # 「58 条手动测延迟太慢」, 但截断会砍掉大量 ≥25M 的可用节点。
 POOL_FILL_MAX = 20          # 单轮兜底最多测几个 (每个 2MB, 上限 40MB/轮) —— 控制流量成本
 
 LINE_RE = re.compile(r"^([\d\.]+):(\d+)#([A-Z]+)_(\d+)\s+\[([\d\.]+)M(?:\s+cv([\d\.]+))?\]")
+
+
+def load_full_cv(path: Path) -> dict:
+    """从 full_ips.txt 读 [ip:port → cv]，补 best_ips.txt 里缺失的 CV。
+
+    2026-12-04 数据链断裂修复: update.py 会同时写 best/full, 但 merge-history.py
+    在自己的轮次里重写 best 时用的 render_row 不写 CV(已修), 于是只要某一轮是
+    merge-history 收尾, 下一轮 parse_best 就拿到 cv=None, 主测速节点全部无标记。
+    full_ips.txt 不受影响(merge-history 不写它), 是 CV 的可靠来源。
+    """
+    out = {}
+    if not path.exists():
+        return out
+    for line in path.read_text().splitlines():
+        m = LINE_RE.match(line.strip())
+        if not m:
+            continue
+        ip, port, _region, _idx, _speed, cv = m.groups()
+        if cv:
+            out[f"{ip}:{port}"] = float(cv)
+    return out
 
 
 def parse_best(path: Path):
@@ -133,13 +185,19 @@ def save_history(path: Path, hist):
 def record_eviction(hist, pool, keys, reason, now):
     """驱逐前留档: 保留节点功勋(count)与原因。
     2026-09-12 实测问题: 被驱逐节点若仍在当次榜, update_pool 会重新入池且 count=1,
-    功勋容错清零 → 下轮再被驱逐, 3.3 天出现 264 次驱逐 / 159 个唯一节点(单节点最多 7 次)。"""
+    功勋容错清零 → 下轮再被驱逐, 3.3 天出现 264 次驱逐 / 159 个唯一节点(单节点最多 7 次)。
+    2026-11-30: 追加保存 probe 统计。原实现驱逐后 probe 丢失, 节点若下一轮进了当次榜
+    就会以 probe={n:0,ok:0} 重入池, 等于低效判据被清空重来(实测 161.117.181.127
+    被判低效驱逐的同一秒被 update_pool 重新入池, 15 次实测记录全丢)。"""
     for k in keys:
         rec = hist.setdefault(k, {"evictions": 0, "max_count": 0, "last_reason": "", "last_ts": ""})
         rec["evictions"] = rec.get("evictions", 0) + 1
         rec["max_count"] = max(int(rec.get("max_count", 0)), int(pool.get(k, {}).get("count", 0)))
         rec["last_reason"] = reason
         rec["last_ts"] = now.isoformat(timespec="minutes")
+        probe = pool.get(k, {}).get("probe")
+        if probe:
+            rec["probe"] = probe
 
 
 def speed_check_due(rec, now):
@@ -181,9 +239,21 @@ def update_pool(pool, rows, hist=None):
                 "speed_fail": 0,
                 "last_speed_check": now_s,
             }
+            # 带回归属的 probe 统计(2026-11-30): 长期成功率不该被一次上榜抹掉。
+            # 本节成功算作一次 probe 采样(ok+1, n+1), 历史失败次数保留。
+            hprobe = hrec.get("probe") if hrec else None
+            if hprobe:
+                pool[key]["probe"] = {"n": int(hprobe.get("n", 0)) + 1,
+                                      "ok": int(hprobe.get("ok", 0)) + 1}
+            else:
+                pool[key]["probe"] = {"n": 1, "ok": 1}
             if restored:
                 print(f"[merge-history] ♻️ {key} 重新入池, 恢复功勋 count={1 + restored} "
                       f"(历史驱逐 {hrec.get('evictions', 0)} 次)")
+            if hprobe:
+                pr = pool[key]["probe"]
+                print(f"[merge-history] ♻️ {key} 恢复实测历史 probe={pr['ok']}/{pr['n']}"
+                      f" ({pr['ok']/pr['n']:.0%})")
     return pool
 
 
@@ -235,17 +305,49 @@ async def speed_test_one(item, timeout=SPEED_TIMEOUT):
         return None
 
 
+async def speed_test_cv(item, timeout=SPEED_TIMEOUT):
+    """双测取中位数 + 变异系数 (2026-12-01)。
+
+    原因: 补位节点单测无 CV → 无 CV 就打不出 ★/☆ → 榜单 2/3 节点不参与质量判定,
+    且截断时 ★ 保底形同虚设。双测与 cfip 主测速口径一致(update.py 也是双测)。
+    返回 (mbps|None, cv_pct|None): 两次都失败 → (None, None); 仅一次成功 → (值, None)。
+    """
+    a = await speed_test_one(item, timeout)
+    b = await speed_test_one(item, timeout)
+    if a is None and b is None:
+        return None, None
+    if a is None:
+        return b, None
+    if b is None:
+        return a, None
+    med = (a + b) / 2
+    if med <= 0:
+        return med, None
+    cv = abs(a - b) / med * 100
+    # 两次都成功 → 用均值代表本轮速度, 差值算 CV
+    return med, cv
+
+
 async def speed_test_all(items, workers=SPEED_WORKERS):
-    """全池并发测速 → {key: mbps}（失败为 None 不收录）"""
+    """全池并发双测速 → (speeds {key: mbps}, cvs {key: cv|None})
+
+    2026-12-01: 由单测改为双测(speed_test_cv), 让补位节点也带 CV。
+    原单测下补位节点无 CV → 打不出 ★/☆, 榜单 2/3 节点不参与质量判定。
+    流量代价: 每节点 20MB 而非 10MB, 家宽无限不成问题。
+    返回两个平行 dict 而非 tuple dict —— 调用点有 20 处都在做数值比较,
+    拆开可让它们零改动继续工作。
+    """
     sem = asyncio.Semaphore(workers)
 
     async def check(item):
         async with sem:
-            mbps = await speed_test_one(item)
-            return (item[0], mbps)
+            mbps, cv = await speed_test_cv(item)
+            return (item[0], mbps, cv)
 
     results = await asyncio.gather(*(check(i) for i in items))
-    return {key: mbps for key, mbps in results if mbps is not None}
+    speeds = {key: mbps for key, mbps, _cv in results if mbps is not None}
+    cvs = {key: cv for key, mbps, cv in results if mbps is not None}
+    return speeds, cvs
 
 
 def miss_limit(rec):
@@ -264,6 +366,7 @@ def quality_mark(cv, speed, rec):
     判据 (优先用当轮双测算出的 CV, 无 CV 时退回池内历史):
       ★   CV < 10% 且 speed > 25M     → 又快又稳, 首选
       ☆   CV >= 10% 且 speed > 25M    → 快但不稳
+      ~   池内 speed 超 SPEED_STALE_H 未刷新 → 数字存疑(2026-11-30 新增)
       (无) 其余(12~25M 或 无 CV 数据)  → 普通可用
       ⚠   rec 有 miss/degrade/speed_fail 异常记录
 
@@ -275,14 +378,69 @@ def quality_mark(cv, speed, rec):
                     + int(rec.get("speed_fail", 0)))
         if abnormal > 0:
             return " ⚠"
-    if cv is not None and speed > 25.0:
-        return " ★" if cv < 10.0 else " ☆"
+        # speed 数字过期(主测速没测到该节点、补位也没测到) → 标 ~ 提示存疑
+        last = rec.get("last_speed_check")
+        if last:
+            try:
+                from datetime import datetime as _dt
+                age_h = (_dt.now() - _dt.fromisoformat(last)).total_seconds() / 3600
+                if age_h > SPEED_STALE_H:
+                    return " ~"
+            except Exception:
+                pass
+    if cv is None:
+        # 当次榜的 CV 来源有两处: best_ips.txt 方括号里的数值 / full_ips.txt 回填。
+        # 都拿不到时(该节点本轮没被 update.py 测到, 只是沿用了旧榜), 退回池内记录的
+        # CV —— 池里的 cv_ts 是上一次真正测出它的时间, 新鲜度由下面的 CV_STALE_H 把关。
+        # 2026-12-04: 168.138.176.180 池内 cv=0.6 streak=2, 却因榜上无 CV 拿不到 ★。
+        if rec and rec.get("cv") is not None:
+            cv = rec.get("cv")
+        else:
+            return ""
+    # CV 必须新鲜: 当次榜的 CV 来自上一轮 merge 写进 best_ips.txt 的值, 不查时间戳
+    # 会让 3 天前的旧 CV 混进本轮判定。补位/兜底/复测的 CV 都是本轮新算的。
+    cv_ts = rec.get("cv_ts") if rec else None
+    if not cv_ts:
+        return ""   # 无时间戳 = 来路不明的旧 CV, 不判
+    try:
+        from datetime import datetime as _dt
+        if (_dt.now() - _dt.fromisoformat(cv_ts)).total_seconds() / 3600 > CV_STALE_H:
+            return ""
+    except Exception:
+        return ""
+
+    # V5 判据 (2026-12-02 用户选 A): 回退 11-26 基线 + 只加跨轮验证。
+    # 速度门槛回到 >25M (11-26 原值), 不引入 30M/22M 那套分档;
+    # ☆ 语义也回到 11-26: 快但不稳 (CV>=10 且 >25M)。
+    # 唯一新增: ★ 需要 star_streak >= 2 —— CV 只是「同一分钟内测两遍」的差异,
+    # 测不出跨时段衰减。实测 10:26 那轮 3 个 ★ 到 11:15 只有 30-37M, 而未标记的
+    # JP_5 实测 50M —— 用户实际体验的是跨时段能力, 不是单次抖动。
+    if cv >= STABLE_MAX:
+        # 不稳。分两种: CV 10-30% 是「快但不稳」(可用但别首选);
+        # CV >= 30% 速度数字本身没有参考价值 —— 实测 SG_9 cv=92.9 / SG_3 cv=75.8
+        # 也被标 ☆, 和「轻微抖动」混在一起, ☆ 就失去意义了。
+        if cv >= UNSTABLE_MAX:
+            return ""
+        return " ☆" if speed > 25.0 else ""
+    if speed > 25.0:
+        streak = int(rec.get("star_streak", 0)) if rec else 0
+        return " ★" if streak >= STAR_STREAK_MIN else ""
     return ""
 
 
 def render_row(ip, port, region, speed, idx, rec=None, cv=None):
+    """渲染一行榜单。
+
+    ⚠️ cv 必须写进方括号内 —— update.py 的输出格式是 `[55.26M cv4.1]`,
+    merge-history 的 LINE_RE 也按这个格式回读。2026-12-04 查出的真 bug:
+    原实现只把 cv 变成 ★/☆ 标记、不写数值, 于是下一轮 parse_best 读回 cv=None
+    → quality_mark 一进来就 return "" → 主测速节点永远打不出标记,
+    只有当轮补位/兜底节点(直接带 cv 走 merged_rows)能拿 ★。
+    这也解释了「★ 永远只有 1-3 个」—— 不是判据严, 是数据链断了。
+    """
     mark = quality_mark(cv, speed, rec)
-    return f"{ip}:{port}#{region}_{idx} [{speed:.2f}M]{mark}"
+    cv_part = f" cv{round(cv, 1):g}" if cv is not None else ""
+    return f"{ip}:{port}#{region}_{idx} [{speed:.2f}M{cv_part}]{mark}"
 
 
 def main():
@@ -295,6 +453,19 @@ def main():
 
     history_path = args.history or (args.pool.parent / "eviction_history.json")
     current = parse_best(args.best)
+    # CV 回填: best_ips.txt 可能因上轮 merge 重写而丢 CV(见 load_full_cv 注释),
+    # full_ips.txt 是可靠来源。只补 cv is None 的行, 不覆盖已有的。
+    _full_cv = load_full_cv(args.best.parent / "full_ips.txt")
+    if _full_cv:
+        _filled = 0
+        current = [
+            (ip, port, region, idx, speed,
+             cv if cv is not None else _full_cv.get(f"{ip}:{port}"))
+            for ip, port, region, idx, speed, cv in current
+        ]
+        _filled = sum(1 for r in current if r[5] is not None)
+        print(f"[merge-history] 🔗 CV 回填: full_ips.txt 提供 {len(_full_cv)} 条, "
+              f"当次榜现在 {_filled}/{len(current)} 条带 CV")
     pool = load_pool(args.pool)
     hist = load_history(history_path)
     now = datetime.now()
@@ -349,7 +520,7 @@ def main():
     if due_items:
         print(f"[merge-history] ⏱️ 每日速度复测: {len(due_items)}/{len(items_now)} 节点到期, 测速中...")
         test_items = [it for it in due_items if it[0] in alive_keys]
-        speeds = asyncio.run(speed_test_all(test_items))
+        speeds, cvs = asyncio.run(speed_test_all(test_items))
         healthy_count = sum(1 for v in speeds.values() if v >= DEGRADE_THRESHOLD)
         healthy_ratio = healthy_count / max(len(test_items), 1)
         deg_this_round = sum(1 for v in speeds.values() if v < DEGRADE_THRESHOLD)
@@ -377,6 +548,16 @@ def main():
                 continue
             pool[key]["speed"] = speeds[key]
             pool[key]["last_speed_check"] = now.isoformat(timespec="minutes")
+            _bcv = cvs.get(key)
+            if _bcv is not None:
+                pool[key]["cv"] = round(_bcv, 1)
+                pool[key]["cv_ts"] = now.isoformat(timespec="minutes")
+                # star_streak: 连续达标轮数。链路熔断期(skip_reason)不更新 ——
+                # 整条线都慢时把全池 streak 清零是误伤, 不是节点变差。
+                if not skip_reason and speeds[key] >= FAST_MIN and _bcv < STABLE_MAX:
+                    pool[key]["star_streak"] = int(pool[key].get("star_streak", 0)) + 1
+                elif not skip_reason:
+                    pool[key]["star_streak"] = 0
             if not skip_reason:
                 if speeds[key] < DEGRADE_THRESHOLD:
                     pool[key]["degrade"] = pool[key].get("degrade", 0) + 1
@@ -458,34 +639,161 @@ def main():
     candidates = list(best_by_ip.values())
 
     revived = []
+    degraded_now = []      # 本轮补位实测触发 degrade 上限的节点
+    low_probe_now = []     # 本轮因补位实测成功率过低被驱逐的节点
     if candidates:
         print(f"[merge-history] ⏱️ 补位候选 {len(candidates)} 个，实时测速中...")
-        cand_speeds = asyncio.run(speed_test_all(candidates))
+        cand_speeds, cand_cvs = asyncio.run(speed_test_all(candidates))
         # 补位样本同样可判定链路降级(与兜底同理): 40 个候选里若健康比例过低,
         # 说明本轮国际出口整体慢, 12M 硬阈值会把好节点全判死。
         cand_floor = link_floor
+        cand_mass_degrade = False
         pos_cand = sorted(v for v in cand_speeds.values() if v > 0)
         if pos_cand and len(pos_cand) >= MIN_RATIO_SAMPLE:
             c_ok = sum(1 for v in pos_cand if v >= DEGRADE_THRESHOLD)
+            # 批量降级保护: 与阶段 A/B 同一判据。健康比例过低 = 链路问题, 不惩罚单个节点。
             if c_ok / len(pos_cand) < NETWORK_FAIL_RATIO:
                 c_med = pos_cand[len(pos_cand) // 2]
                 cand_floor = min(float(DEGRADE_THRESHOLD), round(c_med * LINK_SLOW_FACTOR, 2))
                 print(f"[merge-history] 🧪 补位样本判定链路降级: 健康 {c_ok}/{len(pos_cand)} "
                       f"< {NETWORK_FAIL_RATIO:.0%}, 阈值 → {cand_floor:.1f}M (中位 {c_med:.1f}M)")
+            # 批量降级保护: 判据用「本轮中位数」而非「低速比例」。
+            # 2026-11-27 实测: 41% 低速比例触发了旧的 40% 阈值, 但本轮中位数 17.7M
+            # 完全正常 —— 原因是池本身脏(池内 9 条 <12M 旧节点), 不是链路变慢。
+            # 比例判据分不开「池脏」和「链路坏」; 中位数只低才说明整条线都慢了。
+            if len(pos_cand) >= MIN_RATIO_SAMPLE:
+                c_med_degrade = pos_cand[len(pos_cand) // 2]
+                if c_med_degrade < DEGRADE_THRESHOLD:
+                    cand_mass_degrade = True
+                    print(f"[merge-history] 🚦 补位批量降级保护: 中位数 {c_med_degrade:.1f}M "
+                          f"< {DEGRADE_THRESHOLD:.0f}M, 判定链路问题, 本轮不累计 degrade")
         for key, ip, port, region, _old_speed in candidates:
             cur = cand_speeds.get(key)
+            ps = pool[key].setdefault("probe", {"n": 0, "ok": 0})
             if cur is not None and cur >= cand_floor and cur >= ABS_MIN_SPEED:
-                revived.append((ip, port, region, cur, None))   # 补位无 CV 数据
+                _cv = cand_cvs.get(key)
+                revived.append((ip, port, region, cur, _cv))   # 2026-12-01: 双测后带 CV
                 pool[key]["speed"] = cur              # 实时速度回写池
+                if _cv is not None:
+                    pool[key]["cv"] = round(_cv, 1)   # CV 一并回写, 供 ✓保底与下次参考
+                    pool[key]["cv_ts"] = datetime.now().isoformat(timespec="minutes")
+                    # star_streak (2026-12-02): 连续达标轮数, ★ 需要 >= STAR_STREAK_MIN。
+                    # 链路降级期(cand_mass_degrade)不更新, 避免全池误清零。
+                    if not cand_mass_degrade:
+                        if cur >= FAST_MIN and _cv < STABLE_MAX:
+                            pool[key]["star_streak"] = int(pool[key].get("star_streak", 0)) + 1
+                        else:
+                            pool[key]["star_streak"] = 0
                 pool[key]["degrade"] = 0
+                pool[key]["pending_degrade"] = 0
                 pool[key]["last_speed_check"] = datetime.now().isoformat(timespec="minutes")
+                ps["n"] += 1
+                ps["ok"] += 1
                 print(f"  {ip}: {cur:.1f}M ✅ 补位")
             else:
+                # 只统计真实测出速度的失败(测速本身成功但慢), 不含 TCP/连接失败
+                if cur is not None and cur > 0:
+                    ps["n"] += 1
                 print(f"  {ip}: {cur:.1f}M ❌ 未达阈值或失败，不补位" if cur else f"  {ip}: 测速失败 ❌")
+                # ── 补位实测慢 → 计入 pending_degrade, 连续 2 轮才真的 degrade+1 ──
+                # 2026-11-27: 旧逻辑只在「每日 24h 复测」累加 degrade, 导致复测未到期的
+                # 慢节点长期占池位、浪费补位测速名额。改为用补位实测作采样点。
+                #
+                # 但不能一次慢就 +1: 抖动型节点(如 60.130.209.253, 在 0.4M 与 32M 间摆动)
+                # 会在峰值拿 ★、在低谷被误判死。实测 2026-11-27 14:10 一轮里
+                # 64.204.48.68(池内41.5M) / 60.130.209.253(池内30.3M) 都只测出 0.4-0.5M。
+                # 故引入 pending_degrade: 连续 2 轮补位实测 < 12M 才 degrade+1。
+                # 配合 DEGRADE_MAX=3 相当于需 6 轮持续慢才驱逐 —— 比单轮判定稳得多。
+                # 保护: 本轮补位中位数 < 12M 时判定链路问题, pending 也不累计。
+                if cur is not None and cur > 0 and cur < DEGRADE_THRESHOLD and not cand_mass_degrade:
+                    pend = pool[key].get("pending_degrade", 0) + 1
+                    if pend >= PENDING_DEGRADE_STRIKES:
+                        pool[key]["degrade"] = pool[key].get("degrade", 0) + 1
+                        pool[key]["pending_degrade"] = 0
+                        print(f"    ↳ {ip} 连续 {PENDING_DEGRADE_STRIKES} 轮低速 → "
+                              f"degrade={pool[key]['degrade']}/{DEGRADE_MAX}"
+                              f" (本次 {cur:.1f}M)")
+                    else:
+                        pool[key]["pending_degrade"] = pend
+                        print(f"    ↳ {ip} pending_degrade={pend}/{PENDING_DEGRADE_STRIKES}"
+                              f" ({cur:.1f}M < {DEGRADE_THRESHOLD:.0f}M, 暂不降级)")
+                elif cur is not None and cur > 0:
+                    # 本轮测出可用速度 → pending 清零
+                    if pool[key].get("pending_degrade"):
+                        pool[key]["pending_degrade"] = 0
+            # 命中 degrade 上限则驱逐
+            if pool[key].get("degrade", 0) >= DEGRADE_MAX:
+                degraded_now.append(key)
+            # ── 低效节点驱逐: 补位实测成功率长期过低 ──
+            # 2026-11-30: 9 天数据显示池内 11 个节点实测 >=4 次但成功率 <=34%,
+            # 每轮白占测速名额。典型 188.253.6.249 实测 0/9, 但池内 speed 13.9M
+            # 高于 DEGRADE_THRESHOLD(12M), degrade 永远不累加 → 永久滞留。
+            # 判据: 实测 >= PROBE_STATS_MIN 次且成功率 < PROBE_STATS_RATIO → 驱逐。
+            # 保护: 本轮补位中位数 < 12M(链路问题)时不判定, 避免链路段期污染统计。
+            pstats = pool[key].get("probe") or {}
+            if (not cand_mass_degrade
+                    and pstats.get("n", 0) >= PROBE_STATS_MIN
+                    and key not in degraded_now
+                    and pstats.get("ok", 0) / pstats["n"] < PROBE_STATS_RATIO):
+                low_probe_now.append(key)
+                print(f"    ⚠️ {ip} 补位实测成功率 {pstats['ok']}/{pstats['n']}"
+                      f" = {pstats['ok']/pstats['n']:.0%} < {PROBE_STATS_RATIO:.0%} → 低效驱逐")
         if revived:
             print(f"[merge-history] ✅ 补位 {len(revived)} 个（实时速度）")
+        # 补位实测连续降级到上限 → 驱逐(与阶段 A 的降级驱逐同语义, 只是采样点提前)
+        if degraded_now:
+            record_eviction(hist, pool, degraded_now, "degrade", now)
+            for key in degraded_now:
+                del pool[key]
+            print(f"[merge-history] 🪦 补位降级驱逐 {len(degraded_now)} 个: {degraded_now}")
+        # 低效驱逐(实测成功率过低), 与降级驱逐分开留档, 便于回溯是哪种判据清的
+        if low_probe_now:
+            record_eviction(hist, pool, low_probe_now, "low_probe", now)
+            for key in low_probe_now:
+                del pool[key]
+            print(f"[merge-history] 🪦 低效驱逐 {len(low_probe_now)} 个"
+                  f"(实测成功率 < {PROBE_STATS_RATIO:.0%}): {low_probe_now}")
     else:
         print(f"[merge-history] 无补位候选")
+
+    # ── 离线低效清扫: 覆盖「本轮没被抽中测速」的池节点 ──
+    # 2026-11-30: 上面的低效判据挂在补位候选循环里, 只有被抽中的节点才检查。
+    # 池越大单节点被抽中概率越低 → 死重容易卡住不被判。实测 188.253.6.249
+    # 已有 0/9 的实测记录, 但 18:48 那轮它没进候选, 判据根本没跑到。
+    # 这里在补位之后扫一遍全池, 用已有 probe 数据直接定性(不需要再测)。
+    # 保护: 全池 TCP 存活率过低时不判(链路故障期, probe 统计不可信)。
+    if items:
+        # survive_ratio 在阶段 A 的 if items 分支里计算, 此处同条件保证已赋值。
+        if locals().get("survive_ratio", 1.0) >= NETWORK_FAIL_RATIO:
+            offline_stale = []
+            for key in list(pool.keys()):
+                ps = pool.get(key, {}).get("probe") or {}
+                if ps.get("n", 0) >= PROBE_STATS_MIN and ps["ok"] / ps["n"] < PROBE_STATS_RATIO:
+                    offline_stale.append(key)
+            if offline_stale:
+                record_eviction(hist, pool, offline_stale, "low_probe_offline", now)
+                for key in offline_stale:
+                    del pool[key]
+                print(f"[merge-history] 🧹 离线低效清扫 {len(offline_stale)} 个"
+                      f"(本轮未测到, 依据历史实测): {offline_stale}")
+
+            # ── D: 彻底死节点清理 (2026-12-02 用户选 D) ──
+            # 11-26 基线没有池上限, 池会持续增长, 里面会堆「补位永远测不出速度」的节点
+            # (实测 188.253.6.249 有 0/9 记录仍卡在池里), 白占补位名额、拉长每轮耗时。
+            # 判据刻意严: 8 次实测机会、0 次成功。这不是筛选, 是清理已经证明通不了的。
+            # 不做功勋排序、不做上限、不截断 —— 那套今天已经出过一次事故。
+            offline_dead = []
+            for key in list(pool.keys()):
+                ps = pool.get(key, {}).get("probe") or {}
+                n = ps.get("n", 0)
+                if n >= PROBE_DEAD_MIN and ps.get("ok", 0) == 0:
+                    offline_dead.append(key)
+            if offline_dead:
+                record_eviction(hist, pool, offline_dead, "dead", now)
+                for key in offline_dead:
+                    del pool[key]
+                print(f"[merge-history] 💀 彻底死节点清理 {len(offline_dead)} 个"
+                      f"(实测 {PROBE_DEAD_MIN} 次全失败): {offline_dead}")
 
     # merged_rows 元素: (ip, port, region, speed, cv|None) —— cv 用于打质量标记
     merged_rows = [(ip, port, region, speed, cv)
@@ -515,10 +823,11 @@ def main():
         if fill_cands:
             print(f"[merge-history] 🧩 榜仅 {len(merged_rows)} 条 (< {POOL_FILL_TARGET}), "
                   f"池兜底测速 {len(fill_cands)} 个...")
-            fill_speeds = asyncio.run(speed_test_all(fill_cands))
+            fill_speeds, fill_cvs = asyncio.run(speed_test_all(fill_cands))
             # 兜底自身样本也是「本轮链路快慢」的证据: 到期复测常只有 3-5 个节点、
             # 不足以触发 link_degraded, 但兜底这批 10-20 个足以定性。
             fill_floor = link_floor
+            fill_degraded = False
             pos_fill = sorted(v for v in fill_speeds.values() if v > 0)
             if pos_fill:
                 f_ok = sum(1 for v in pos_fill if v >= DEGRADE_THRESHOLD)
@@ -526,6 +835,7 @@ def main():
                 if len(pos_fill) >= MIN_RATIO_SAMPLE and f_ratio < NETWORK_FAIL_RATIO:
                     f_med = pos_fill[len(pos_fill) // 2]
                     fill_floor = min(float(DEGRADE_THRESHOLD), round(f_med * LINK_SLOW_FACTOR, 2))
+                    fill_degraded = True
                     print(f"[merge-history] 🧪 兜底样本判定链路降级: 健康 {f_ok}/{len(pos_fill)} "
                           f"< {NETWORK_FAIL_RATIO:.0%}, 阈值 → {fill_floor:.1f}M (中位 {f_med:.1f}M)")
             # 兜底: 绝对下限 (不随链路缩放) —— 榜单最终服务于「能用」, 太慢的节点
@@ -533,8 +843,18 @@ def main():
             for key, ip, port, region, _old in fill_cands:
                 cur = fill_speeds.get(key)
                 if cur is not None and cur >= fill_floor and cur >= ABS_MIN_SPEED:
-                    fill_added.append((ip, port, region, cur, None))   # 兜底无 CV 数据
+                    _fcv = fill_cvs.get(key)
+                    fill_added.append((ip, port, region, cur, _fcv))   # 2026-12-01: 双测后带 CV
                     pool[key]["speed"] = cur
+                    if _fcv is not None:
+                        pool[key]["cv"] = round(_fcv, 1)
+                        pool[key]["cv_ts"] = datetime.now().isoformat(timespec="minutes")
+                        # star_streak (2026-12-02): 兜底入榜同样累积连续达标轮数
+                        if not fill_degraded:
+                            if cur >= FAST_MIN and _fcv < STABLE_MAX:
+                                pool[key]["star_streak"] = int(pool[key].get("star_streak", 0)) + 1
+                            else:
+                                pool[key]["star_streak"] = 0
                     pool[key]["degrade"] = 0
                     pool[key]["speed_fail"] = 0
                     pool[key]["last_speed_check"] = datetime.now().isoformat(timespec="minutes")
@@ -546,6 +866,24 @@ def main():
                 print(f"[merge-history] ✅ 兜底补厚 {len(fill_added)} 个")
 
     merged_rows.sort(key=lambda r: -r[3])
+
+    # ── 阶段 C3: 榜单截断 Top N (2026-12-01) ──
+    # 用户反馈: 58 条节点在 Clash / 小火箭里手动测延迟要等很久。
+    # 数据: 58 条里 20-30M 区间堆了 32 条, 实际只用最前面几条 → 明显冗余。
+    # 做法: 按速度降序截取 BEST_TOP_N 条, 但保底保留所有 ★ (CV<10% 且 >25M,
+    # 最稳定的那批) —— 稳定优先于快, 不能让一个 60M 的抖动节点挤掉 26M 的 ★。
+    # 池不受影响: 补位继续挖好节点, 只是不全部推给客户端。
+    truncated = 0
+    if BEST_TOP_N > 0 and len(merged_rows) > BEST_TOP_N:
+        starred = [r for r in merged_rows if "★" in quality_mark(r[4], r[3], pool.get(f"{r[0]}:{r[1]}"))]
+        rest = [r for r in merged_rows if r not in starred]
+        # ★ 全留, 剩余名额按速度补
+        keep = starred[:BEST_TOP_N] + sorted(rest, key=lambda r: -r[3])[:max(0, BEST_TOP_N - len(starred))]
+        truncated = len(merged_rows) - len(keep)
+        merged_rows = sorted(keep, key=lambda r: -r[3])
+        print(f"[merge-history] ✂️ 榜单截断 Top {BEST_TOP_N}: "
+              f"{len(keep) + truncated} → {len(keep)} 条 (含 ★{len(starred)}), "
+              f"剔除 {truncated} 条低分冗余 (最低保留 {merged_rows[-1][3]:.1f}M)")
 
     region_counters = {}
     lines = []
@@ -560,9 +898,15 @@ def main():
     pool = update_pool(pool, current, hist)
 
     # ── 阶段 D: 池容量上限（池一度涨到 98 条, 池越大补位候选越多 → 放大实时测速成本）──
+    # 2026-12-02 修: 原判据 `k not in current_keys` 只排除「当次主测速」的节点,
+    # 补位入榜的节点照样被当成可淘汰 → 实测清掉了 13 条榜单节点, 含 2 个 ★
+    # (129.150.49.34 50.2M ★ / 138.2.83.57 33.8M ★)。它们 count 低(刚回池)被优先淘汰,
+    # 而慢但来得早的节点反而留下 —— 淘汰判据与「谁有价值」完全相反。
+    # 改为排除「本轮所有上榜节点」(current ∪ 补位 ∪ 兜底)。
     if len(pool) > MAX_POOL_SIZE:
+        board_keys = {f"{ip}:{port}" for ip, port, _r, _s, _cv in merged_rows}
         prunable = sorted(
-            (k for k in pool if k not in current_keys),
+            (k for k in pool if k not in board_keys),
             key=lambda k: (pool[k].get("count", 0), pool[k].get("speed", 0.0)),
         )
         drop = prunable[: len(pool) - MAX_POOL_SIZE]
@@ -571,6 +915,9 @@ def main():
             for k in drop:
                 del pool[k]
             print(f"[merge-history] 🗑️ 池超上限 {MAX_POOL_SIZE}, 淘汰 {len(drop)} 条功勋最低条目: {drop}")
+        if len(pool) > MAX_POOL_SIZE:
+            print(f"[merge-history] ⚠️ 池仍超上限: {len(pool)} > {MAX_POOL_SIZE} "
+                  f"(上榜节点受保护不淘汰, 本轮容忍)")
 
     args.pool.write_text(json.dumps(pool, ensure_ascii=False, indent=1))
     save_history(history_path, hist)
