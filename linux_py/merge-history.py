@@ -496,9 +496,13 @@ def render_row(ip, port, region, speed, idx, rec=None, cv=None):
     # 格式与 cv 同放方括号内(`[45.84M cv1.7 115ms]`), LINE_RE 已兼容。
     lat = rec.get("lat_ms") if rec else None
     mark = quality_mark(cv, speed, rec, lat)
-    cv_part = f" cv{round(cv, 1):g}" if cv is not None else ""
+    # 2026-12-05 用户要求: 榜单不显示 CV。小火箭/Clash 的节点名显示区域窄,
+    # `[59.01M cv9.8 76ms]` 会被截断。CV 已不参与判星, 显示价值低; 延迟必须留
+    # (它是主判据, 不显示则用户无法理解为何某节点没星)。保留 2 位小数去掉一位,
+    # 进一步压缩: `[59.0M 76ms]`。
     lat_part = f" {round(float(lat))}ms" if lat is not None else ""
-    return f"{ip}:{port}#{region}_{idx} [{speed:.2f}M{cv_part}{lat_part}]{mark}"
+    spd = f"{speed:.1f}" if speed >= 10 else f"{speed:.2f}"
+    return f"{ip}:{port}#{region}_{idx} [{spd}M{lat_part}]{mark}"
 
 
 def main():
