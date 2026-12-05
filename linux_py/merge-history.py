@@ -40,6 +40,9 @@ DEGRADE_MAX = 3             # 连续降级 N 次 → 移除（约 3 天）
 TCP_TIMEOUT = 3.5           # TCP 预检超时（秒）——1.5s 在出口 RTT 劣化期(94-209ms)会大面积误判死亡,
                             # 导致池存活率假性 0-22% → 补位机制哑火(2026-09-10 实测)
 TCP_WORKERS = 50            # TCP 预检并发
+LAT_PROBES = 3              # 每个节点握手次数, 取最小值。见 tcp_alive 注释:
+                            # 单次握手含首次连接惩罚, 同一节点实测可差 100ms。
+                            # 3 次 × 80 节点 ≈ 多花 2-3 秒, 但延迟数字才可信。
 SPEED_WORKERS = 8           # 速度复测并发
 SPEED_DOWNLOAD_BYTES = 10000000 # 复测下载量（10MB/节点，与 cfip 主测速口径统一）。
                                 # 原 2MB 在 200ms RTT 下慢启动期占比过半, 实测低估 2.9~3.7 倍
@@ -286,27 +289,37 @@ def update_pool(pool, rows, hist=None):
 
 
 async def tcp_alive(ip: str, port: int, timeout: float):
-    """TCP 握手连通性 + 延迟。返回延迟(ms)或 None(不通)。
+    """TCP 握手连通性 + 延迟(ms)。返回延迟或 None(不通)。
 
     2026-12-05: 原实现只返回 bool, 把握手耗时丢掉了。而握手耗时正是
     小火箭 CONNECT 连通性测试测的东西 —— 用户刷 X/YouTube/TikTok 时
-    真正感知的也是它。顺手保留, 零额外网络成本。
+    真正感知的也是它。
+
+    2026-12-05 二次修正: 单次握手存在「首次连接惩罚」(DNS 缓存空、NAT
+    建表、路由查找), 实测同一节点 10 分钟内从 179ms 变 80ms。而抖动与
+    排队只会让延迟变大、不会变小, 所以 N 次取最小值最接近真实链路 RTT。
+    实测依据: 并发 1/6/50 三档测出的中位差异 <15ms, 证明并发不是主因,
+    单次采样才是。
     """
     import time as _t
-    t0 = _t.perf_counter()
-    try:
-        _, writer = await asyncio.wait_for(
-            asyncio.open_connection(ip, port), timeout=timeout
-        )
-        lat_ms = (_t.perf_counter() - t0) * 1000
-        writer.close()
+    best = None
+    for _ in range(LAT_PROBES):
+        t0 = _t.perf_counter()
         try:
-            await writer.wait_closed()
+            _, writer = await asyncio.wait_for(
+                asyncio.open_connection(ip, port), timeout=timeout
+            )
+            lat_ms = (_t.perf_counter() - t0) * 1000
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+            if best is None or lat_ms < best:
+                best = lat_ms
         except Exception:
             pass
-        return lat_ms
-    except Exception:
-        return None
+    return best
 
 
 async def filter_alive(items, timeout=TCP_TIMEOUT, workers=TCP_WORKERS):
