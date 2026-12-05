@@ -1,21 +1,48 @@
 #!/bin/bash
 set -euo pipefail
 
-# ⚠️ SCRIPT_DIR 必须在任何 cd 之前算, 且用 readlink -f 解析绝对路径。
-# 2026-12-05 事故: 原代码先 `cd /home/stevensxy/cfip-tools/linux_py` 再算
+# ─────────────────────────────────────────────────────────────
+# 两个目录, 必须都显式声明, 不要依赖隐式 cwd。
+#
+#   CFIP_STATE_DIR : 本脚本自己的目录 —— 池状态 + 自研逻辑
+#                     (cfip-updater.sh / merge-history.py / history_pool.json)
+#                     不在 Git, 生命周期与本机绑定。
+#   CFIP_CODE_DIR  : fork 的上游项目 —— 测速代码 + 榜单产物
+#                     (update.py / best_ips.txt / full_ips.txt)
+#                     由 Git 管理, 会被上游更新。
+#
+# 2026-12-05 事故: 原代码先 cd 到 CFIP_CODE_DIR, 之后才用
 #   SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# 当脚本以相对路径 `./cfip-updater.sh` 启动时(Bash cron 即如此),
-# BASH_SOURCE[0] 在切换后的 cwd 下已无法解析到脚本真实所在目录,
-# 结果 SCRIPT_DIR 落到 linux_py → --pool 指向了不存在的
-# linux_py/history_pool.json → merge-history 以空/新建池运行
-# → 池从 79 个塌成 24 个, 补位候选只剩 7 个, 榜单从 47 条掉到 23 条。
-SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
-if [ ! -f "$SCRIPT_DIR/history_pool.json" ]; then
-  echo "ERROR: 池文件不存在: $SCRIPT_DIR/history_pool.json (SCRIPT_DIR=$SCRIPT_DIR)" >&2
-  exit 1
+# 解析自身路径。当脚本以相对路径 ./cfip-updater.sh 启动(cron 正是如此)时,
+# BASH_SOURCE[0] 在切换后的 cwd 下解析不到脚本真实目录,
+# SCRIPT_DIR 落到 linux_py → --pool 指向不存在的 linux_py/history_pool.json
+# → merge-history 以空池运行 → 池 79 塌成 24, 补位候选 42→7, 榜单 43→23 条。
+# 教训: 两个路径要对称地显式声明, 一隐一显最容易错。
+# ─────────────────────────────────────────────────────────────
+CFIP_CODE_DIR="/home/stevensxy/cfip-tools/linux_py"
+CFIP_STATE_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+
+# 前置校验: 两个目录都要在, 缺任何一项立即失败(不静默降级)
+for _d in "$CFIP_CODE_DIR" "$CFIP_STATE_DIR"; do
+  if [ ! -d "$_d" ]; then
+    echo "ERROR: 目录不存在: $_d" >&2
+    exit 1
+  fi
+done
+for _f in "$CFIP_CODE_DIR/update.py" "$CFIP_STATE_DIR/merge-history.py"; do
+  if [ ! -f "$_f" ]; then
+    echo "ERROR: 必需文件不存在: $_f" >&2
+    echo "       CFIP_CODE_DIR=$CFIP_CODE_DIR" >&2
+    echo "       CFIP_STATE_DIR=$CFIP_STATE_DIR" >&2
+    exit 1
+  fi
+done
+# 池文件不存在 = 首次运行, 给明确警告但不阻断(会以空池起, 只出当次榜单)
+if [ ! -f "$CFIP_STATE_DIR/history_pool.json" ]; then
+  echo "WARN: 池文件不存在: $CFIP_STATE_DIR/history_pool.json (首次运行? 本轮将无补位)" >&2
 fi
 
-cd /home/stevensxy/cfip-tools/linux_py
+cd "$CFIP_CODE_DIR"
 
 # 测速阶段必须直连（防止代理干扰 --resolve 测速）
 unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
@@ -34,9 +61,9 @@ LOG_DIR="${CRON_OUTPUT_DIR:-/home/stevensxy/.hermes/cron/output/a1497428ad91}"
 # 按天分文件：旧版累积单文件且行内无时间戳，任何"最近 N 天"的分析都无从下手（2026-09-12 修复）
 MERGE_LOG="$LOG_DIR/merge-history-$(TZ='Asia/Shanghai' date +%F).log"
 set +e  # merge 失败不应阻断后续 push(已有当次 best 可推)
-/usr/bin/python3 "$SCRIPT_DIR/merge-history.py" \
-  --best /home/stevensxy/cfip-tools/linux_py/best_ips.txt \
-  --pool "$SCRIPT_DIR/history_pool.json" 2>&1 \
+/usr/bin/python3 "$CFIP_STATE_DIR/merge-history.py" \
+  --best "$CFIP_CODE_DIR/best_ips.txt" \
+  --pool "$CFIP_STATE_DIR/history_pool.json" 2>&1 \
   | awk '{ print strftime("%Y-%m-%d %H:%M:%S"), $0; fflush() }' \
   | tee -a "$MERGE_LOG"
 MERGE_STATUS=${PIPESTATUS[0]}
@@ -48,7 +75,7 @@ fi
 # ── 阶段 2.5: 测速环境自检 + 空结果保护 ──
 # 2026-11-08 实测: 12:06 那轮 50 候选只出 2 个 fast(6:01 同批节点出 16 个), 榜单被塌成 2 条
 # 覆盖到 GitHub。根因是测速当时带宽被占, 不是节点变差。原阈值 5 在「只出 2 条」时不触发。
-BEST_COUNT=$(wc -l < /home/stevensxy/cfip-tools/linux_py/best_ips.txt | tr -d ' ')
+BEST_COUNT=$(wc -l < "$CFIP_CODE_DIR/best_ips.txt" | tr -d ' ')
 MIN_BEST_FOR_PUSH=8
 
 # 基线带宽自检: 直连拉 8MB, 低于 MIN_BASELINE_MBPS 说明家宽/上游正被占用, 本轮测速不可信
@@ -71,7 +98,7 @@ if [ "$BEST_COUNT" -lt "$MIN_BEST_FOR_PUSH" ]; then
 fi
 
 # 阶段3: 统一推送到 GitHub（best + full + README）
-WORK_DIR="/home/stevensxy/cfip-tools/linux_py"
+WORK_DIR="$CFIP_CODE_DIR"
 SYNC_DIR="$WORK_DIR/.github-sync"
 REPO="https://github.com/StevenSXY/cfbest.git"
 BRANCH="results"
