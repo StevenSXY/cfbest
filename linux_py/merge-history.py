@@ -85,7 +85,9 @@ RESTORE_COUNT_CAP = 6       # 重新入池时恢复的历史 count 上限。原 
 MIN_RATIO_SAMPLE = 8        # 比例类判据(健康比例/降级比例)的最少样本数, 样本不足时只记录不判定
 PENDING_DEGRADE_STRIKES = 2 # 连续 N 轮补位实测 < 12M 才 degrade+1 (容忍抖动型节点:
                             # 60.130.209.253 在 0.4M 与 32M 间摆动, 单轮判定会误杀)
-SPEED_STALE_H = 6           # 池内 speed 超过此小时数 → 榜单标 ~ 表示数字存疑
+SPEED_STALE_H = 6           # 【2026-12-06 起已无引用】原用于 ~ 标记(速度数字存疑)。
+                            # ~ 已删除(★ 改由延迟决定, 速度只作门槛)。保留常量仅为
+                            # 兼容旧日志/文档引用, 新代码不要再依赖它。
                             # 2026-11-30: 实测 9 条节点 speed 超 24h 未刷新(最久 47h),
                             # 仍按旧值参与排序与 ★ 判定, 会误导手动选节点。
 PROBE_STATS_MIN = 5         # 补位实测成功率判据的最少样本数
@@ -435,15 +437,19 @@ def miss_limit(rec):
 def quality_mark(cv, speed, rec, lat=None):
     """质量标记: 让「优质节点」在 Clash/小火箭列表里一眼可辨。
 
-    2026-11-26 实测依据: 同一批节点连测 3 轮, CV 中位 15.1%, 4/16 节点 CV>25%,
-    单节点三轮速度可差 51% —— 速度数字本身不足以判断质量, 必须配 CV。
+    2026-12-05 判据重构为「延迟优先」: 用户主要刷 X/YouTube/TikTok ——
+    大量小请求型应用, 带宽 8M 就够 1080p, 真正决定体验的是每个请求的响应。
+    实测 5 个 CV 判据下的 ★ 里 3 个延迟 >240ms, 而 60M/74ms 的最优节点
+    因 cv11.6 被踢出 —— 旧判据与真实场景错配。
 
-    判据 (优先用当轮双测算出的 CV, 无 CV 时退回池内历史):
-      ★   CV < 10% 且 speed > 25M     → 又快又稳, 首选
-      ☆   CV >= 10% 且 speed > 25M    → 快但不稳
-      ~   池内 speed 超 SPEED_STALE_H 未刷新 → 数字存疑(2026-11-30 新增)
-      (无) 其余(12~25M 或 无 CV 数据)  → 普通可用
+    判据:
+      ★   延迟 < 120ms 且 speed >= 25M   → 首选(CV 不参与)
+      ☆   延迟 < 250ms 且 speed >= 15M   → 次优, 可用
+      (无) 延迟 >= 250ms 或速度不达标     → 普通
       ⚠   rec 有 miss/degrade/speed_fail 异常记录
+
+    ~ 标记已于 2026-12-06 删除: 它防的是「旧速度骗到 ★」, 而 ★ 现在由延迟决定,
+    速度只是门槛。实测 74ms 的节点仅因 cv_ts 6.1h 就被贴 ~, 纯属误导。
 
     为什么不用旧的 count 数字: count 是「累计上榜次数」, 手动测试也会让它 +1,
     曾被误读为「连续 N 轮稳定」(★25 实为 8 天前的累计值)。
@@ -453,20 +459,12 @@ def quality_mark(cv, speed, rec, lat=None):
                     + int(rec.get("speed_fail", 0)))
         if abnormal > 0:
             return " ⚠"
-        # speed 数字过期 → 标 ~ 提示存疑。
-        # 2026-12-05 修 bug: 原实现查 last_speed_check(语义=最后一次「尝试」测速),
-        # 但速度数字来自 cv_ts(最后一次「测出成绩」)。两字段可以差很远 —— 实测
-        # 45.66.129.216 last_speed_check=7.1h 但 speed 值更早, 仍被判为新鲜。
-        # 统一查 cv_ts: 它才是「这个速度数字何时测得」的真实时间戳。
-        _stale = rec.get("cv_ts")
-        if _stale:
-            try:
-                from datetime import datetime as _dt
-                age_h = (_dt.now() - _dt.fromisoformat(_stale)).total_seconds() / 3600
-                if age_h > SPEED_STALE_H:
-                    return " ~"
-            except Exception:
-                pass
+        # 2026-12-06 删除 ~ 标记。原意是「speed 数字超过 SPEED_STALE_H 未刷新 →
+        # 存疑」, 防止旧速度骗到 ★ (2026-11-30 引入时 ★ 判据是 CV<10 且 speed>25)。
+        # 但 2026-12-05 起 ★ 由延迟决定、速度只作门槛, 该前提消失:
+        #   实测 45.192.200.133:8443 延迟 74ms(全榜第二快)却因 cv_ts 6.1h 被贴 ~,
+        #   纯属误导。延迟每轮实测, 节点不行会立刻暴露, 不需要用速度新旧来判断。
+        # 保留 ⚠(真实异常记录) — 它与判据变更无关, 是独立风险信号。
     if cv is None and rec and rec.get("cv") is not None:
         cv = rec.get("cv")   # 池内旧 CV 仅用于显示, 不再决定是否有资格判星
 
