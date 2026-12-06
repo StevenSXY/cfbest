@@ -378,26 +378,36 @@ async def speed_test_cv(item, timeout=SPEED_TIMEOUT):
     return med, cv
 
 
-async def speed_test_all(items, workers=SPEED_WORKERS):
-    """全池并发双测速 → (speeds {key: mbps}, cvs {key: cv|None})
+async def speed_test_all(items, workers=SPEED_WORKERS, need_lat=None):
+    """全池并发双测速 → (speeds {key: mbps}, cvs {key: cv|None}, lats {key: ms})
 
     2026-12-01: 由单测改为双测(speed_test_cv), 让补位节点也带 CV。
     原单测下补位节点无 CV → 打不出 ★/☆, 榜单 2/3 节点不参与质量判定。
     流量代价: 每节点 20MB 而非 10MB, 家宽无限不成问题。
-    返回两个平行 dict 而非 tuple dict —— 调用点有 20 处都在做数值比较,
+    返回平行 dict 而非 tuple dict —— 调用点有 20 处都在做数值比较,
     拆开可让它们零改动继续工作。
+
+    2026-12-06: 加 need_lat —— 需要补延迟的 key 集合。阶段 A 只对「池内已有
+    节点」做 TCP 预检, 新进池/本轮新上榜的节点从未被握手测过, lat_ms 为 None,
+    榜单上显示成 `[71.2M]` 无延迟, 且 quality_mark 退回旧口径不公平。
+    在测速时顺带补一次握手, 连接成本几乎为零。
     """
     sem = asyncio.Semaphore(workers)
+    need = set(need_lat or ())
 
     async def check(item):
         async with sem:
             mbps, cv = await speed_test_cv(item)
-            return (item[0], mbps, cv)
+            lat = None
+            if item[0] in need:
+                lat = await tcp_alive(item[1], item[2], TCP_TIMEOUT)
+            return (item[0], mbps, cv, lat)
 
     results = await asyncio.gather(*(check(i) for i in items))
-    speeds = {key: mbps for key, mbps, _cv in results if mbps is not None}
-    cvs = {key: cv for key, mbps, cv in results if mbps is not None}
-    return speeds, cvs
+    speeds = {key: mbps for key, mbps, _cv, _l in results if mbps is not None}
+    cvs = {key: cv for key, mbps, cv, _l in results if mbps is not None}
+    lats = {key: lat for key, _m, _c, lat in results if lat is not None}
+    return speeds, cvs, lats
 
 
 def miss_limit(rec):
@@ -603,7 +613,15 @@ def main():
     if due_items:
         print(f"[merge-history] ⏱️ 每日速度复测: {len(due_items)}/{len(items_now)} 节点到期, 测速中...")
         test_items = [it for it in due_items if it[0] in alive_keys]
-        speeds, cvs = asyncio.run(speed_test_all(test_items))
+        # need_lat: 阶段A 已给存活节点采过延迟, 这里只补「A 阶段没采到」的
+        need_lat_b = {it[0] for it in test_items
+                      if pool.get(it[0], {}).get("lat_ms") is None}
+        speeds, cvs, lats_b = asyncio.run(speed_test_all(test_items, need_lat=need_lat_b))
+        for _k, _lat in lats_b.items():
+            if _k in pool:
+                pool[_k]["lat_ms"] = round(_lat, 1)
+                pool[_k]["lat_ts"] = now.isoformat(timespec="minutes")
+                lat_by_key[_k] = _lat
         healthy_count = sum(1 for v in speeds.values() if v >= DEGRADE_THRESHOLD)
         healthy_ratio = healthy_count / max(len(test_items), 1)
         deg_this_round = sum(1 for v in speeds.values() if v < DEGRADE_THRESHOLD)
@@ -720,7 +738,15 @@ def main():
     low_probe_now = []     # 本轮因补位实测成功率过低被驱逐的节点
     if candidates:
         print(f"[merge-history] ⏱️ 补位候选 {len(candidates)} 个，实时测速中...")
-        cand_speeds, cand_cvs = asyncio.run(speed_test_all(candidates))
+        need_lat_c = {c[0] for c in candidates
+                      if pool.get(c[0], {}).get("lat_ms") is None}
+        cand_speeds, cand_cvs, cand_lats = asyncio.run(
+            speed_test_all(candidates, need_lat=need_lat_c))
+        for _k, _lat in cand_lats.items():
+            if _k in pool:
+                pool[_k]["lat_ms"] = round(_lat, 1)
+                pool[_k]["lat_ts"] = now.isoformat(timespec="minutes")
+                lat_by_key[_k] = _lat
         # 补位样本同样可判定链路降级(与兜底同理): 40 个候选里若健康比例过低,
         # 说明本轮国际出口整体慢, 12M 硬阈值会把好节点全判死。
         cand_floor = link_floor
@@ -893,7 +919,15 @@ def main():
         if fill_cands:
             print(f"[merge-history] 🧩 榜仅 {len(merged_rows)} 条 (< {POOL_FILL_TARGET}), "
                   f"池兜底测速 {len(fill_cands)} 个...")
-            fill_speeds, fill_cvs = asyncio.run(speed_test_all(fill_cands))
+            need_lat_f = {c[0] for c in fill_cands
+                          if pool.get(c[0], {}).get("lat_ms") is None}
+            fill_speeds, fill_cvs, fill_lats = asyncio.run(
+                speed_test_all(fill_cands, need_lat=need_lat_f))
+            for _k, _lat in fill_lats.items():
+                if _k in pool:
+                    pool[_k]["lat_ms"] = round(_lat, 1)
+                    pool[_k]["lat_ts"] = now.isoformat(timespec="minutes")
+                    lat_by_key[_k] = _lat
             # 兜底自身样本也是「本轮链路快慢」的证据: 到期复测常只有 3-5 个节点、
             # 不足以触发 link_degraded, 但兜底这批 10-20 个足以定性。
             fill_floor = link_floor
