@@ -335,6 +335,21 @@ async def filter_alive(items, timeout=TCP_TIMEOUT, workers=TCP_WORKERS):
     return results
 
 
+async def fill_lat_all(items, workers=SPEED_WORKERS):
+    """批量补采 TCP 握手延迟 → [(key, lat|None)]。
+
+    专供「渲染前补齐」使用: 主测速新进池的节点在渲染时不在 pool 快照里,
+    quality_mark 拿不到 lat 会退回旧 CV 口径且榜单显示缺延迟。
+    """
+    sem = asyncio.Semaphore(workers)
+
+    async def chk(it):
+        async with sem:
+            return it[0], await tcp_alive(it[1], it[2], TCP_TIMEOUT)
+
+    return await asyncio.gather(*(chk(i) for i in items))
+
+
 async def speed_test_one(item, timeout=SPEED_TIMEOUT):
     """单节点真实测速（curl --resolve 直连，--noproxy 保证不走代理）→ Mbps 或 None"""
     _, ip, port, _region, _speed = item
@@ -983,11 +998,41 @@ def main():
               f"{len(keep) + truncated} → {len(keep)} 条 (含 ★{len(starred)}), "
               f"剔除 {truncated} 条低分冗余 (最低保留 {merged_rows[-1][3]:.1f}M)")
 
+    # ── 渲染前补齐延迟 (2026-12-06) ──
+    # 关键时序: 下面渲染循环用的是当前 pool 快照, 而 update_pool 在渲染之后才执行。
+    # 因此「本轮主测速新进池的节点」在渲染时 pool 里还没有它 → rec 为 None →
+    # 榜单显示成 `[13.2M]` 无延迟 (实测 KR_7 131.186.26.94 就栽在这里: 它由
+    # update.py 直接产出, 从未经过任何 speed_test_all 调用, probe 统计也只有 1/1)。
+    # 在渲染前统一补齐, 一处覆盖所有入口, 胜过在三条测速路径分别兜底。
+    _missing_lat = [r for r in merged_rows
+                    if (lambda k: k not in pool or pool[k].get("lat_ms") is None)(
+                        f"{r[0]}:{r[1]}")]
+    if _missing_lat:
+        _ml_items = [(f"{r[0]}:{r[1]}", r[0], r[1], r[2], r[3]) for r in _missing_lat]
+        _lat_res = asyncio.run(fill_lat_all(_ml_items))
+        _filled_n = 0
+        for k, lat in _lat_res:
+            if lat is None:
+                continue
+            if k not in pool:
+                # 该节点尚未入池(update_pool 还没跑), 只在 lat_by_key 里留一份,
+                # 供本次渲染使用; update_pool 之后不会覆盖它, 下一轮会自然补上。
+                lat_by_key[k] = lat
+            else:
+                pool[k]["lat_ms"] = round(lat, 1)
+                pool[k]["lat_ts"] = now.isoformat(timespec="minutes")
+                lat_by_key[k] = lat
+            _filled_n += 1
+        print(f"[merge-history] 📶 渲染前补采延迟: {_filled_n}/{len(_ml_items)} 条")
+
     region_counters = {}
     lines = []
     for ip, port, region, speed, cv in merged_rows:
         region_counters[region] = region_counters.get(region, 0) + 1
         rec = pool.get(f"{ip}:{port}")
+        if rec is None:
+            # 尚未入池的新节点: 用 lat_by_key 里刚补采的延迟构造一个轻量记录
+            rec = {"lat_ms": lat_by_key[f"{ip}:{port}"]} if f"{ip}:{port}" in lat_by_key else None
         lines.append(render_row(ip, port, region, speed, region_counters[region], rec, cv))
 
     args.best.write_text("\n".join(lines) + "\n")
